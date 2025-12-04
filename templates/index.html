@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Module 7: Advanced Vision System</title>
+    <style>
+        :root { --primary: #0d6efd; --secondary: #6c757d; --bg: #f8f9fa; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: var(--bg); color: #333; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; }
+        
+        h1 { margin-bottom: 10px; }
+        .tabs { display: flex; gap: 10px; margin-bottom: 20px; }
+        .tab-btn { padding: 10px 20px; border: 1px solid #ddd; background: white; cursor: pointer; border-radius: 4px; transition: all 0.2s; }
+        .tab-btn.active { background: var(--primary); color: white; border-color: var(--primary); }
+        
+        .view-panel { display: none; width: 100%; max-width: 1200px; text-align: center; }
+        .view-panel.active { display: block; }
+
+        .stereo-container { display: flex; justify-content: center; gap: 20px; margin-top: 20px; flex-wrap: wrap; }
+        .canvas-wrapper { position: relative; border: 2px solid #333; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .stereo-img { display: block; max-width: 45vw; height: auto; cursor: crosshair; }
+        
+        .marker { position: absolute; width: 12px; height: 12px; background: rgba(255, 0, 0, 0.8); border: 2px solid white; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
+        
+        #instruction-bar { background: #e9ecef; padding: 15px; border-radius: 6px; font-weight: 600; width: 100%; max-width: 800px; margin: 0 auto; box-sizing: border-box; }
+        #output-log { margin-top: 15px; color: var(--primary); font-family: monospace; font-size: 1.1em; }
+        
+        .stream-box { background: black; border: 4px solid #333; margin: 20px auto; min-width: 640px; min-height: 480px; display: inline-block; }
+        .action-btn { background: #198754; color: white; padding: 12px 25px; text-decoration: none; border-radius: 5px; display: inline-block; margin-top: 20px; font-weight: bold; }
+        .reset-btn { background: var(--secondary); margin-top: 20px; border: none; color: white; padding: 10px 20px; cursor: pointer; border-radius: 4px; }
+    </style>
+</head>
+<body>
+
+    <h1>Module 7 Assignment</h1>
+
+
+    <div class="tabs">
+        <button class="tab-btn active" data-target="panel-stereo">Stereo Calibration</button>
+        <button class="tab-btn" data-target="panel-pose">Pose Analysis</button>
+    </div>
+
+    <div id="panel-stereo" class="view-panel active">
+        <h2>Measurement Interface</h2>
+        <div id="instruction-bar">Initialize: Select Center Point on Left Image</div>
+        <div id="output-log"></div>
+
+        <div class="stereo-container">
+            <div class="canvas-wrapper" id="wrapper-left">
+                <img id="img-left" class="stereo-img" src="{{ url_for('static', filename='left_img.jpg') }}">
+            </div>
+            <div class="canvas-wrapper" id="wrapper-right">
+                <img id="img-right" class="stereo-img" src="{{ url_for('static', filename='right_img.jpg') }}">
+            </div>
+        </div>
+        <button class="reset-btn" onclick="location.reload()">Reset All</button>
+    </div>
+
+    <div id="panel-pose" class="view-panel">
+        <h2>Live Kinematics</h2>
+        <p>Data recording is active.</p>
+        <div class="stream-box">
+            <img id="live-feed" width="640" height="480">
+        </div>
+        <br>
+        <a href="{{ url_for('serve_csv') }}" class="action-btn">Export CSV</a>
+    </div>
+
+    <script>
+        // --- Service Layer ---
+        class ApiService {
+            static async send(endpoint, payload) {
+                try {
+                    const res = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify(payload)
+                    });
+                    const data = await res.json();
+                    if (data.error) throw new Error(data.error);
+                    return data;
+                } catch (err) {
+                    alert("System Error: " + err.message);
+                    throw err;
+                }
+            }
+        }
+
+        // --- State Machine ---
+        const WorkflowManager = {
+            state: {
+                step: 1,
+                depthZ: 0,
+                ptLeft: null,
+                pt1: null,
+                imgDim: { w: 0, h: 0 }
+            },
+
+            // State definitions
+            transitions: {
+                1: { msg: "Next: Select Same Point on RIGHT Image", target: 'img-left', next: 2 },
+                2: { msg: "Calibrated. Now click Left Edge of object (Left Img)", target: 'img-right', next: 3 },
+                3: { msg: "Click Right Edge of object (Width)", target: 'img-left', next: 4 },
+                4: { msg: "Measurement done. Click Top Edge (Height)", target: 'img-left', next: 5, calc: 'width' },
+                5: { msg: "Click Bottom Edge", target: 'img-left', next: 6 },
+                6: { msg: "Process Complete.", target: 'img-left', next: 7, calc: 'height' }
+            },
+
+            init() {
+                this.bindUI();
+                this.bindTabs();
+            },
+
+            bindTabs() {
+                document.querySelectorAll('.tab-btn').forEach(btn => {
+                    btn.addEventListener('click', (e) => {
+                        // UI Toggle
+                        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+                        document.querySelectorAll('.view-panel').forEach(p => p.classList.remove('active'));
+                        e.target.classList.add('active');
+                        document.getElementById(e.target.dataset.target).classList.add('active');
+
+                        // Logic Toggle
+                        const feed = document.getElementById('live-feed');
+                        feed.src = (e.target.dataset.target === 'panel-pose') 
+                            ? "{{ url_for('video_feed') }}" 
+                            : "";
+                    });
+                });
+            },
+
+            bindUI() {
+                ['img-left', 'img-right'].forEach(id => {
+                    document.getElementById(id).addEventListener('click', (e) => this.handleClick(e));
+                });
+            },
+
+            extractCoords(evt, imgElem) {
+                const rect = imgElem.getBoundingClientRect();
+                this.state.imgDim.w = imgElem.naturalWidth;
+                this.state.imgDim.h = imgElem.naturalHeight;
+                
+                const ratioX = imgElem.naturalWidth / rect.width;
+                const ratioY = imgElem.naturalHeight / rect.height;
+
+                return {
+                    x: (evt.clientX - rect.left) * ratioX,
+                    y: (evt.clientY - rect.top) * ratioY,
+                    rawX: evt.clientX - rect.left,
+                    rawY: evt.clientY - rect.top,
+                    parent: imgElem.parentElement
+                };
+            },
+
+            renderMarker(x, y, parent) {
+                const mk = document.createElement('div');
+                mk.className = 'marker';
+                mk.style.left = x + 'px';
+                mk.style.top = y + 'px';
+                parent.appendChild(mk);
+            },
+
+            async handleClick(e) {
+                const stepCfg = this.transitions[this.state.step];
+                if (!stepCfg || e.target.id !== stepCfg.target) return;
+
+                const coords = this.extractCoords(e, e.target);
+                this.renderMarker(coords.rawX, coords.rawY, coords.parent);
+
+                // Logic Dispatcher
+                if (this.state.step === 1) {
+                    this.state.ptLeft = coords;
+                    this.advanceState(stepCfg);
+                } 
+                else if (this.state.step === 2) {
+                    // FIX 2: Updated to match 'def handle_stereo_calc()' in app.py
+                    const res = await ApiService.send("{{ url_for('handle_stereo_calc') }}", {
+                        p_left: this.state.ptLeft,
+                        p_right: coords,
+                        img_w: this.state.imgDim.w,
+                        img_h: this.state.imgDim.h
+                    });
+                    this.state.depthZ = res.Z;
+                    this.log(`Calibration: Z = ${res.Z} cm`);
+                    this.advanceState(stepCfg);
+                }
+                else if ([3, 5].includes(this.state.step)) {
+                    this.state.pt1 = coords;
+                    this.advanceState(stepCfg);
+                }
+                else if ([4, 6].includes(this.state.step)) {
+                    // FIX 3: Updated to match 'def handle_dist_calc()' in app.py
+                    const res = await ApiService.send("{{ url_for('handle_dist_calc') }}", {
+                        p1: this.state.pt1,
+                        p2: coords,
+                        Z: this.state.depthZ,
+                        img_w: this.state.imgDim.w,
+                        img_h: this.state.imgDim.h
+                    });
+                    const type = stepCfg.calc === 'width' ? 'Width' : 'Height';
+                    this.log(`${type}: ${res.dist_cm} cm`);
+                    this.advanceState(stepCfg);
+                }
+            },
+
+            advanceState(cfg) {
+                document.getElementById('instruction-bar').innerHTML = cfg.msg;
+                this.state.step = cfg.next;
+            },
+
+            log(msg) {
+                const logDiv = document.getElementById('output-log');
+                logDiv.innerHTML += `<div>> ${msg}</div>`;
+            }
+        };
+
+        // Initialize Application
+        document.addEventListener('DOMContentLoaded', () => WorkflowManager.init());
+
+    </script>
+</body>
+</html>
